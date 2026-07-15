@@ -3,8 +3,12 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'dart:convert';
 import 'package:uuid/uuid.dart';
 import 'package:flutter/services.dart';
+import 'package:hive_flutter/hive_flutter.dart';
+import 'package:crypto/crypto.dart';
 
-void main() {
+void main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await Hive.initFlutter();
   runApp(const PasswordManagerApp());
 }
 
@@ -73,12 +77,14 @@ class _AuthScreenState extends State<AuthScreen> {
     final prefs = await SharedPreferences.getInstance();
     if (_isFirstTime) {
       await prefs.setString('master_pin', pin);
+      await _openEncryptedBox(pin);
       if (mounted) {
         Navigator.pushReplacementNamed(context, '/home');
       }
     } else {
       final savedPin = prefs.getString('master_pin');
       if (pin == savedPin) {
+        await _openEncryptedBox(pin);
         if (mounted) {
           Navigator.pushReplacementNamed(context, '/home');
         }
@@ -86,6 +92,13 @@ class _AuthScreenState extends State<AuthScreen> {
         setState(() => _error = 'Incorrect PIN');
       }
     }
+  }
+
+  Future<void> _openEncryptedBox(String pin) async {
+    final bytes = utf8.encode(pin);
+    final digest = sha256.convert(bytes);
+    final encryptionKey = digest.bytes;
+    await Hive.openBox<String>('vault', encryptionCipher: HiveAesCipher(encryptionKey));
   }
 
   @override
@@ -109,7 +122,7 @@ class _AuthScreenState extends State<AuthScreen> {
                 const SizedBox(height: 8),
                 Text(
                   _isFirstTime
-                      ? 'This PIN will be used to unlock your passwords. Don\'t forget it!'
+                      ? 'This PIN will be used to encrypt your vault. Don\'t forget it!'
                       : 'Unlock your secure vault',
                   textAlign: TextAlign.center,
                   style: Theme.of(context).textTheme.bodyMedium?.copyWith(
@@ -197,11 +210,12 @@ class _HomeScreenState extends State<HomeScreen> {
   List<PasswordEntry> _passwords = [];
   List<PasswordEntry> _filteredPasswords = [];
   final TextEditingController _searchController = TextEditingController();
-  bool _isLoading = true;
+  late Box<String> _vaultBox;
 
   @override
   void initState() {
     super.initState();
+    _vaultBox = Hive.box<String>('vault');
     _loadPasswords();
     _searchController.addListener(_onSearchChanged);
   }
@@ -212,27 +226,18 @@ class _HomeScreenState extends State<HomeScreen> {
     super.dispose();
   }
 
-  Future<void> _loadPasswords() async {
-    final prefs = await SharedPreferences.getInstance();
-    final String? passwordsJson = prefs.getString('passwords');
-    if (passwordsJson != null) {
-      final List<dynamic> decoded = jsonDecode(passwordsJson);
-      setState(() {
-        _passwords = decoded.map((e) => PasswordEntry.fromJson(e)).toList();
-        _filteredPasswords = _passwords;
-        _isLoading = false;
-      });
-    } else {
-      setState(() {
-        _isLoading = false;
-      });
+  void _loadPasswords() {
+    final List<PasswordEntry> loaded = [];
+    for (var key in _vaultBox.keys) {
+      final jsonStr = _vaultBox.get(key);
+      if (jsonStr != null) {
+        loaded.add(PasswordEntry.fromJson(jsonDecode(jsonStr)));
+      }
     }
-  }
-
-  Future<void> _savePasswords() async {
-    final prefs = await SharedPreferences.getInstance();
-    final encoded = jsonEncode(_passwords.map((e) => e.toJson()).toList());
-    await prefs.setString('passwords', encoded);
+    setState(() {
+      _passwords = loaded;
+      _filteredPasswords = _passwords;
+    });
   }
 
   void _onSearchChanged() {
@@ -246,6 +251,7 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   void _addOrUpdatePassword(PasswordEntry entry) {
+    _vaultBox.put(entry.id, jsonEncode(entry.toJson()));
     setState(() {
       final index = _passwords.indexWhere((e) => e.id == entry.id);
       if (index >= 0) {
@@ -255,15 +261,14 @@ class _HomeScreenState extends State<HomeScreen> {
       }
       _onSearchChanged();
     });
-    _savePasswords();
   }
 
   void _deletePassword(String id) {
+    _vaultBox.delete(id);
     setState(() {
       _passwords.removeWhere((e) => e.id == id);
       _onSearchChanged();
     });
-    _savePasswords();
   }
 
   void _showPasswordDialog({PasswordEntry? entry}) {
@@ -298,61 +303,62 @@ class _HomeScreenState extends State<HomeScreen> {
           IconButton(
             icon: const Icon(Icons.lock),
             tooltip: 'Lock Vault',
-            onPressed: () {
-              Navigator.pushReplacementNamed(context, '/');
+            onPressed: () async {
+              await Hive.box<String>('vault').close();
+              if (context.mounted) {
+                Navigator.pushReplacementNamed(context, '/');
+              }
             },
           ),
         ],
       ),
-      body: _isLoading
-          ? const Center(child: CircularProgressIndicator())
-          : Column(
-              children: [
-                Padding(
-                  padding: const EdgeInsets.all(16.0),
-                  child: TextField(
-                    controller: _searchController,
-                    decoration: InputDecoration(
-                      hintText: 'Search passwords...',
-                      prefixIcon: const Icon(Icons.search),
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(16),
-                      ),
-                      filled: true,
-                    ),
-                  ),
+      body: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.all(16.0),
+            child: TextField(
+              controller: _searchController,
+              decoration: InputDecoration(
+                hintText: 'Search passwords...',
+                prefixIcon: const Icon(Icons.search),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(16),
                 ),
-                Expanded(
-                  child: _filteredPasswords.isEmpty
-                      ? Center(
-                          child: Column(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              Icon(Icons.folder_open, size: 64, color: Colors.grey.shade600),
-                              const SizedBox(height: 16),
-                              Text(
-                                _searchController.text.isEmpty
-                                    ? 'Vault is empty\nTap + to add a password'
-                                    : 'No passwords found',
-                                textAlign: TextAlign.center,
-                                style: TextStyle(color: Colors.grey.shade500),
-                              ),
-                            ],
-                          ),
-                        )
-                      : ListView.builder(
-                          itemCount: _filteredPasswords.length,
-                          itemBuilder: (context, index) {
-                            final entry = _filteredPasswords[index];
-                            return PasswordListTile(
-                              entry: entry,
-                              onTap: () => _showPasswordDialog(entry: entry),
-                            );
-                          },
-                        ),
-                ),
-              ],
+                filled: true,
+              ),
             ),
+          ),
+          Expanded(
+            child: _filteredPasswords.isEmpty
+                ? Center(
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(Icons.folder_open, size: 64, color: Colors.grey.shade600),
+                        const SizedBox(height: 16),
+                        Text(
+                          _searchController.text.isEmpty
+                              ? 'Vault is empty\nTap + to add a password'
+                              : 'No passwords found',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(color: Colors.grey.shade500),
+                        ),
+                      ],
+                    ),
+                  )
+                : ListView.builder(
+                    itemCount: _filteredPasswords.length,
+                    itemBuilder: (context, index) {
+                      final entry = _filteredPasswords[index];
+                      return PasswordListTile(
+                        entry: entry,
+                        onTap: () => _showPasswordDialog(entry: entry),
+                      );
+                    },
+                  ),
+          ),
+        ],
+      ),
       floatingActionButton: FloatingActionButton(
         onPressed: () => _showPasswordDialog(),
         child: const Icon(Icons.add),
@@ -454,7 +460,7 @@ class _PasswordDialogState extends State<PasswordDialog> {
   }
 
   void _generatePassword() {
-    const chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#\$%^&*()';
+    const chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#\\\$%^&*()';
     final random = List.generate(16, (index) => chars[(chars.length * (DateTime.now().microsecondsSinceEpoch % 1000) / 1000).floor() % chars.length]).join();
     setState(() {
       _passwordController.text = random;
